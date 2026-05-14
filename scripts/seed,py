@@ -1,0 +1,203 @@
+"""
+Seed script — run once to populate demo data.
+
+Usage:
+    python scripts/seed.py
+
+Creates:
+- 1 orchestrator
+- 2 doctors (providers): orthopedics, cardiology
+- 1 interviewer (provider): Python + SQL, L1/L2
+- 1 conference room (provider): capacity 6
+- 2 seekers: a patient and a candidate
+- 3 appointment configurations: medical, interview, sales
+- Availability slots for all providers (next 7 days, 9am-5pm)
+"""
+
+import asyncio
+import sys
+import os
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import NullPool
+from app.db.models import Base, User, UserRole, Configuration, AvailabilitySlot, MatchingStrategy
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql+asyncpg://postgres:password@localhost:5432/appointment_ai"
+)
+
+
+async def seed():
+    engine = create_async_engine(DATABASE_URL, poolclass=NullPool, echo=False)
+    SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with SessionLocal() as db:
+        # --- Users ---
+        orchestrator = User(
+            email="orchestrator@demo.com",
+            name="Admin Orchestrator",
+            role=UserRole.orchestrator,
+        )
+
+        dr_sharma = User(
+            email="dr.sharma@hospital.demo",
+            name="Dr. Priya Sharma",
+            role=UserRole.provider,
+            attributes={
+                "specialization": "orthopedics",
+                "experience_years": 12,
+                "languages": ["english", "hindi"],
+                "appointment_types": ["medical"],
+            },
+        )
+
+        dr_mehta = User(
+            email="dr.mehta@hospital.demo",
+            name="Dr. Raj Mehta",
+            role=UserRole.provider,
+            attributes={
+                "specialization": "cardiology",
+                "experience_years": 8,
+                "languages": ["english"],
+                "appointment_types": ["medical"],
+            },
+        )
+
+        interviewer_anand = User(
+            email="anand@techcorp.demo",
+            name="Anand Krishnan",
+            role=UserRole.provider,
+            attributes={
+                "skills": ["python", "sql", "machine_learning"],
+                "interview_levels": ["L1", "L2"],
+                "appointment_types": ["interview"],
+            },
+        )
+
+        conf_room = User(
+            email="room.101@techcorp.demo",
+            name="Conference Room 101",
+            role=UserRole.provider,
+            attributes={
+                "room_type": "conference_room",
+                "capacity": 6,
+                "has_whiteboard": True,
+                "has_projector": True,
+                "floor": 3,
+                "appointment_types": ["interview"],
+            },
+        )
+
+        patient_ravi = User(
+            email="ravi.patient@demo.com",
+            name="Ravi Kumar",
+            role=UserRole.seeker,
+            preferences={
+                "auto_approve": False,
+                "available_window": {"start": "10:00", "end": "17:00"},
+            },
+        )
+
+        candidate_meera = User(
+            email="meera.candidate@demo.com",
+            name="Meera Nair",
+            role=UserRole.seeker,
+            preferences={
+                "auto_approve": True,
+                "available_window": {"start": "09:00", "end": "18:00"},
+            },
+        )
+
+        db.add_all([
+            orchestrator, dr_sharma, dr_mehta,
+            interviewer_anand, conf_room,
+            patient_ravi, candidate_meera,
+        ])
+        await db.commit()
+
+        # --- Configurations ---
+        medical_config = Configuration(
+            appointment_type="medical",
+            duration_minutes=30,
+            matching_strategy=MatchingStrategy.prefer_entity,
+            max_days_ahead=14,
+            min_retry_hours=24,
+            required_provider_attributes={"specialization": "required"},
+            initiator="seeker",
+            description="Patient books a doctor appointment. Seeker chooses doctor by name.",
+        )
+
+        interview_config = Configuration(
+            appointment_type="interview",
+            duration_minutes=60,
+            matching_strategy=MatchingStrategy.prefer_timeslot,
+            max_days_ahead=7,
+            min_retry_hours=12,
+            required_provider_attributes={"skills": "required", "interview_levels": "required"},
+            initiator="orchestrator",
+            description="Candidate books interview slot. Provider identity hidden — seeker picks time.",
+        )
+
+        sales_config = Configuration(
+            appointment_type="sales",
+            duration_minutes=45,
+            matching_strategy=MatchingStrategy.random,
+            max_days_ahead=30,
+            min_retry_hours=48,
+            required_provider_attributes={},
+            initiator="provider",
+            description="Sales rep books prospect. System auto-assigns slot.",
+        )
+
+        db.add_all([medical_config, interview_config, sales_config])
+        await db.commit()
+
+        # --- Availability slots: next 7 days, 9am-5pm in 1-hour blocks ---
+        providers = [dr_sharma, dr_mehta, interviewer_anand, conf_room]
+        slots_to_add = []
+        now = datetime.now(timezone.utc)
+        start_day = now.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=1)
+
+        for provider in providers:
+            for day_offset in range(7):
+                day = start_day + timedelta(days=day_offset)
+                if day.weekday() >= 5:  # skip weekends
+                    continue
+                for hour in range(9, 17):  # 9am to 4pm (last slot ends 5pm)
+                    slot_start = day.replace(hour=hour)
+                    slot_end = slot_start + timedelta(hours=1)
+                    slots_to_add.append(
+                        AvailabilitySlot(
+                            user_id=provider.id,
+                            start_time=slot_start,
+                            end_time=slot_end,
+                        )
+                    )
+
+        db.add_all(slots_to_add)
+        await db.commit()
+
+        print("\n✅ Seed complete!")
+        print(f"   Users created: {7}")
+        print(f"   Configurations: {3} (medical, interview, sales)")
+        print(f"   Availability slots: {len(slots_to_add)}")
+        print("\n   Demo accounts:")
+        print("   orchestrator@demo.com")
+        print("   dr.sharma@hospital.demo  (orthopedics)")
+        print("   dr.mehta@hospital.demo   (cardiology)")
+        print("   anand@techcorp.demo      (interviewer: python/sql)")
+        print("   room.101@techcorp.demo   (conference room)")
+        print("   ravi.patient@demo.com    (patient seeker)")
+        print("   meera.candidate@demo.com (candidate seeker, auto-approve ON)")
+        print("\n   Login: POST /auth/request-otp → check server logs for OTP → POST /auth/verify-otp")
+
+
+if __name__ == "__main__":
+    asyncio.run(seed())
